@@ -4,7 +4,7 @@
 //
 //  Linker options (Code::Blocks -> Linker settings -> Other linker options):
 //        -lfreeglut -lopengl32 -lglu32 -lwinmm -lgdi32
-//  Linux:   g++ SmartCity3D_Realistic.cpp -o city -lglut -lGLU -lGL
+//  Linux:   g++ SmartCity3D_Fixed.cpp -o city -lglut -lGLU -lGL
 //
 //  CONTROLS
 //    P  pause / resume          N  day / night          W  sunny / rain
@@ -30,7 +30,7 @@
 
 static const float PI = 3.14159265f;
 static const float LANE = 3.5f;        // lane centre offset
-static const float STOPD = 11.0f;      // stop line distance from centre
+static const float STOPD = 15.5f;      // stop before zebra crossing; keep vehicle bumpers clear of pedestrians
 static const float WORLD = 78.0f;      // vehicles wrap at +-WORLD
 static const int   NRAIN = 700;
 static const int   NSTAR = 320;
@@ -51,6 +51,7 @@ struct Veh {
 };
 struct Ped { int cw; float lat, t; int dirW, state; bool ready; float anim, spd; int skin; float sh[3]; };
 struct Look { float sh[3]; float pa[3]; int skin; bool vest; };
+struct WalkPed { float pos, anim; int axis, side, dir, skin; float sh[3]; };
 struct Bys {
     float sx, sz, tx, tz, x, z, yaw; int role; float anim, delay; Look look; bool visible;
 };
@@ -63,6 +64,7 @@ struct TL { float impact, cry, dispatch, arrive, walk, lift, carry, load, depart
 static const int NV = 20;
 static Veh veh[NV];
 static Ped peds[8];
+static WalkPed sidewalkPeds[8];
 static Bys bys[6];
 static std::vector<Pt> pts;
 static std::vector<Bld> blds;
@@ -152,10 +154,9 @@ static void  vehXZ(int lane, float pos, float &x, float &z) {
     if (laneAxis(lane) == 0) { x = pos; z = laneOff(lane); } else { x = laneOff(lane); z = pos; }
 }
 // 0 red, 1 yellow, 2 green for vehicles on axis (0 = east-west, 1 = north-south)
+static bool pedsOnRoad();
 static int sigState(int axis) {
-    // In rain, use yellow caution signals so drivers slow down.
-    if (isRainy() && accState == ACC_NONE) return 1;
-    if (accState != ACC_NONE) return 0;
+    if (accState != ACC_NONE || pedsOnRoad()) return 0;
     if (axis == 0) return phase == 0 ? 2 : (phase == 1 ? 1 : 0);
     return phase == 3 ? 2 : (phase == 4 ? 1 : 0);
 }
@@ -180,13 +181,16 @@ static void setType(Veh &v, int t) {
 static void initVehicles() {
     static const int types[NV] = { CAR, BUS, CAR, TRUCK, CAR,   TRUCK, CAR, BIKE, CAR, BUS,
                                    CAR, BIKE, BUS, CAR, CAR,    BUS, CAR, CAR, TRUCK, BIKE };
-    static const float D[5] = { 17, 31, 45, 59, 73 };
+    // Keep the front bumper of even the longest bus/truck safely BEFORE the stop line.
+    // The old 17-unit spawn put long vehicles inside the junction at startup,
+    // so pedestrians could appear among moving traffic.
+    static const float D[5] = { 25, 40, 55, 70, 85 };
     static const float pal[8][3] = { {0.95f,0.30f,0.28f}, {0.25f,0.50f,0.95f}, {1.0f,0.82f,0.20f}, {0.30f,0.78f,0.42f},
                                      {0.96f,0.96f,0.98f}, {0.98f,0.55f,0.18f}, {0.65f,0.40f,0.90f}, {0.20f,0.80f,0.85f} };
     for (int i = 0; i < NV; i++) {
         Veh &v = veh[i]; v.lane = i / 5; int dir = laneDir(v.lane);
         setType(v, types[i]);
-        v.pos = -dir * D[i % 5]; v.speed = v.vmax * 0.6f; v.braking = false; v.actor = false; v.pedal = frand(0, 6);
+        v.pos = -dir * D[i % 5]; v.speed = 0.0f; v.braking = false; v.actor = false; v.pedal = frand(0, 6);
         int c = (i * 3 + 1) % 8; v.r = pal[c][0]; v.g = pal[c][1]; v.b = pal[c][2];
         if (v.type == BUS) { v.r = 1.0f; v.g = 0.72f; v.b = 0.15f; }
         if (v.type == TRUCK) { v.r = 0.90f; v.g = 0.45f; v.b = 0.30f; }
@@ -196,44 +200,193 @@ static float brakeSpeed(float gap, float minGap) {
     if (gap <= minGap) return 0.0f;
     return sqrtf(2.0f * 5.0f * (gap - minGap));
 }
+// Do not let a vehicle enter the junction while a vehicle from the other
+// road is still crossing it. This prevents cars/buses from passing through each other.
+static bool vehicleInsideJunction(const Veh &v) {
+    // Measure position in the vehicle's direction of travel.
+    float along = v.pos * laneDir(v.lane);
+    float front = along + v.len * 0.5f;
+    float rear  = along - v.len * 0.5f;
+    // A vehicle occupies the junction after its front crosses the stop
+    // line and until its rear clears the opposite stop line.
+    return front > -STOPD + 0.15f && rear < STOPD - 0.15f;
+}
+static bool crossTrafficInJunction(int lane) {
+    int axis = laneAxis(lane);
+    for (int j = 0; j < NV; j++) {
+        if (veh[j].actor || laneAxis(veh[j].lane) == axis) continue;
+        if (vehicleInsideJunction(veh[j])) return true;
+    }
+    return false;
+}
 static bool laneFreeAt(int self, int lane, float pos) {
     for (int j = 0; j < NV; j++) if (j != self && veh[j].lane == lane && fabsf(veh[j].pos - pos) < 16.0f) return false;
     return true;
 }
 static void updateVehicles(float dt) {
     int stopped[4] = { 0, 0, 0, 0 };
-    for (int i = 0; i < NV; i++) {
-        Veh &v = veh[i]; if (v.actor) continue;
-        int dir = laneDir(v.lane), ax = laneAxis(v.lane);
-        float allow = v.vmax * (rainAmt > 0.5f ? 0.8f : 1.0f);
-        for (int j = 0; j < NV; j++) {
-            if (j == i || veh[j].lane != v.lane) continue;
-            float d = (veh[j].pos - v.pos) * dir;
-            if (d > 0) allow = fminf(allow, brakeSpeed(d - (v.len + veh[j].len) / 2, 2.0f));
+
+    // Update each lane from the front vehicle to the last vehicle.
+    // This means every following vehicle sees the leader's new position.
+    for (int lane = 0; lane < 4; lane++) {
+        int order[NV], count = 0;
+        int dir = laneDir(lane);
+        int axis = laneAxis(lane);
+
+        for (int i = 0; i < NV; i++) {
+            if (veh[i].lane == lane && !veh[i].actor)
+                order[count++] = i;
         }
-        float front = v.pos + dir * v.len / 2, dist = -STOPD - front * dir;
-        if (dist > -0.5f) {
-            int s = sigState(ax); bool stop = false;
-            // in rain the road is slippery: drivers stop earlier for YELLOW
-            float decel = isRainy() ? 6.0f : 9.0f;
-            if (s == 0) stop = true;
-            else if (s == 1 && v.speed * v.speed / decel < dist) stop = true;
-            if (pedBlock[ax] || accState != ACC_NONE) stop = true;
-            if (stop) allow = fminf(allow, brakeSpeed(dist, 0.2f));
+
+        // Sort by distance along the lane: smallest is at the back.
+        for (int i = 0; i < count; i++) {
+            for (int j = i + 1; j < count; j++) {
+                if (veh[order[i]].pos * dir > veh[order[j]].pos * dir) {
+                    int temp = order[i];
+                    order[i] = order[j];
+                    order[j] = temp;
+                }
+            }
         }
-        v.braking = allow < v.speed - 0.3f;
-        if (v.speed > allow) v.speed = fmaxf(allow, v.speed - 9.0f * dt); else v.speed = fminf(allow, v.speed + 3.5f * dt);
-        v.pos += dir * v.speed * dt; v.pedal += v.speed * dt * 3.0f;
-        if (v.speed < 0.3f && dist > -0.5f && dist < 40.0f) stopped[v.lane]++;
-        if (v.pos * dir > WORLD + 10.0f) {
-            float np = -dir * WORLD;
-            if (laneFreeAt(i, v.lane, np)) { v.pos = np; v.speed = v.vmax * 0.8f; } else { v.pos = dir * (WORLD + 10.0f); v.speed = 0; }
+
+        // Front-to-back update.
+        for (int n = count - 1; n >= 0; n--) {
+            Veh &v = veh[order[n]];
+
+            float decel = (rainAmt > 0.5f) ? 4.0f : 5.5f;
+            float accel = 2.0f;
+            float maxSpeed = v.vmax * (rainAmt > 0.5f ? 0.78f : 1.0f);
+            float targetSpeed = maxSpeed;
+
+            // Find the nearest vehicle in front, using its updated position.
+            int leader = -1;
+            float nearest = 1.0e9f;
+            for (int j = 0; j < NV; j++) {
+                if (j == order[n] || veh[j].actor || veh[j].lane != lane) continue;
+                float ahead = (veh[j].pos - v.pos) * dir;
+                if (ahead > 0.0f && ahead < nearest) {
+                    nearest = ahead;
+                    leader = j;
+                }
+            }
+
+            float gap = 1.0e9f;
+            if (leader >= 0) {
+                Veh &frontCar = veh[leader];
+                gap = nearest - 0.5f * (v.len + frontCar.len);
+                float safeGap = 3.5f + v.speed * 0.35f;
+
+                // Smoothly slow down behind a slower vehicle.
+                float followSpeed = sqrtf(frontCar.speed * frontCar.speed +
+                    2.0f * decel * fmaxf(0.0f, gap - safeGap));
+                targetSpeed = fminf(targetSpeed, followSpeed);
+            }
+
+            // Distance from the front bumper to the stop line.
+            float along = v.pos * dir;
+            float frontAlong = along + v.len * 0.5f;
+            float stopDistance = -STOPD - frontAlong;
+            bool mustStop = false;
+
+            // If anyone is on a crossing, keep every vehicle stopped, including
+            // vehicles that were already beyond the stop line. The crossing
+            // phase cannot release until all pedestrians reach the far sidewalk.
+            if (pedsOnRoad()) mustStop = true;
+
+            if (stopDistance > 0.0f) {
+                int light = sigState(axis);
+
+                // Red: stop. Yellow: stop if there is enough braking distance.
+                if (light == 0) {
+                    mustStop = true;
+                } else if (light == 1) {
+                    float stoppingDistance = (v.speed * v.speed) / (2.0f * decel);
+                    mustStop = stoppingDistance + 2.0f < stopDistance;
+                }
+
+                // Do not enter while pedestrians are crossing or an
+                // opposing-direction vehicle is still inside the junction.
+                if (pedBlock[axis] || accState != ACC_NONE)
+                    mustStop = true;
+
+                if (stopDistance < 24.0f && crossTrafficInJunction(lane))
+                    mustStop = true;
+            }
+
+            if (mustStop) {
+                float room = fmaxf(0.0f, stopDistance - 1.3f);
+                float signalSpeed = sqrtf(2.0f * decel * room);
+                targetSpeed = fminf(targetSpeed, signalSpeed);
+            }
+
+            // Acceleration and braking are gradual, never instant.
+            float oldSpeed = v.speed;
+            if (targetSpeed < v.speed)
+                v.speed = fmaxf(targetSpeed, v.speed - decel * dt);
+            else
+                v.speed = fminf(targetSpeed, v.speed + accel * dt);
+
+            float move = v.speed * dt;
+
+            // Final physical safety limit: never let any same-lane vehicle overlap.
+            // Re-check actual bumper coordinates after the leader update.
+            float maxMove = move;
+            for (int j = 0; j < NV; j++) {
+                if (j == order[n] || veh[j].actor || veh[j].lane != lane) continue;
+                float ahead = (veh[j].pos - v.pos) * dir;
+                if (ahead <= 0.0f) continue;
+                float clearGap = ahead - 0.5f * (v.len + veh[j].len);
+                float allowed = fmaxf(0.0f, clearGap - 2.5f);
+                if (maxMove > allowed) maxMove = allowed;
+            }
+            if (maxMove < move) {
+                move = maxMove;
+                v.speed = (dt > 0.0001f) ? move / dt : 0.0f;
+            }
+
+            // Stop exactly before the stop line when the light is red.
+            if (mustStop && move > fmaxf(0.0f, stopDistance - 1.3f)) {
+                move = fmaxf(0.0f, stopDistance - 1.3f);
+                v.speed = 0.0f;
+            }
+
+            v.pos += dir * move;
+            v.pedal += move * 3.0f;
+            v.braking = (v.speed < oldSpeed - 0.05f);
+
+            if (v.speed < 0.35f && stopDistance > 0.0f &&
+                stopDistance < 40.0f)
+                stopped[lane]++;
         }
     }
-    trafficJam = false;
-    for (int l = 0; l < 4; l++) if (stopped[l] >= 4) trafficJam = true;
-}
 
+    // Recycle only after the vehicle has left the visible road and only
+    // when there is enough room at the beginning of its lane.
+    for (int i = 0; i < NV; i++) {
+        Veh &v = veh[i];
+        if (v.actor) continue;
+
+        int dir = laneDir(v.lane);
+        if (v.pos * dir >= WORLD + 9.5f) {
+            float spawnPos = -dir * WORLD;
+            if (laneFreeAt(i, v.lane, spawnPos)) {
+                v.pos = spawnPos;
+                v.speed = 0.0f;
+                v.braking = false;
+            } else {
+                // Hold at the road edge; retry on the next frame.
+                v.pos = dir * (WORLD + 9.5f);
+                v.speed = 0.0f;
+                v.braking = false;
+            }
+        }
+    }
+
+    trafficJam = false;
+    for (int lane = 0; lane < 4; lane++) {
+        if (stopped[lane] >= 4) trafficJam = true;
+    }
+}
 // ---------------------------------------------------------------------
 //  pedestrians at the four zebra crossings
 // ---------------------------------------------------------------------
@@ -248,7 +401,7 @@ static float pedYaw(const Ped &p) {
     return p.dirW > 0 ? -90.0f : 90.0f;
 }
 static bool pedsOnRoad() {
-    for (int i = 0; i < 8; i++) if (peds[i].state == 1 && fabsf(peds[i].t) < 7.6f) return true;
+    for (int i = 0; i < 8; i++) if (peds[i].state == 1) return true;
     return false;
 }
 static void initPeds() {
@@ -256,24 +409,89 @@ static void initPeds() {
                                         {0.75f,0.50f,0.90f}, {0.98f,0.60f,0.30f}, {0.30f,0.80f,0.85f}, {0.90f,0.35f,0.35f} };
     for (int i = 0; i < 8; i++) {
         Ped &p = peds[i]; p.cw = i / 2; p.lat = (i % 2 == 0) ? -0.9f : 0.9f;
-        p.t = (i % 2 == 0) ? -7.9f : 7.9f; p.dirW = (i % 2 == 0) ? 1 : -1;
+        p.t = (i % 2 == 0) ? -12.8f : 12.8f; p.dirW = (i % 2 == 0) ? 1 : -1;
         p.state = 0; p.ready = false; p.anim = frand(0, 6); p.spd = 2.9f; p.skin = i % 3;
         for (int k = 0; k < 3; k++) p.sh[k] = shirts[i][k];
     }
 }
+// Separate pedestrians walk continuously on the sidewalks, not on the road.
+static void initSidewalkPeds() {
+    static const float shirts[8][3] = {
+        {0.90f,0.35f,0.35f},{0.25f,0.55f,0.95f},{0.95f,0.70f,0.20f},{0.25f,0.70f,0.45f},
+        {0.75f,0.45f,0.85f},{0.95f,0.55f,0.25f},{0.20f,0.75f,0.80f},{0.85f,0.35f,0.60f}
+    };
+    for (int i = 0; i < 8; i++) {
+        WalkPed &p = sidewalkPeds[i];
+        p.axis = i % 2; p.side = (i < 4) ? -1 : 1;
+        static const float startPos[4] = { -58.0f, -38.0f, 38.0f, 58.0f };
+        p.pos = startPos[i % 4];
+        p.dir = (i % 3 == 0) ? -1 : 1; p.anim = frand(0, 6); p.skin = i % 3;
+        for (int k = 0; k < 3; k++) p.sh[k] = shirts[i][k];
+    }
+}
+static void updateSidewalkPeds(float dt) {
+    for (int i = 0; i < 8; i++) {
+        WalkPed &p = sidewalkPeds[i];
+        p.pos += p.dir * 1.35f * dt;
+
+        // The centre from -14 to +14 is a road/junction, NOT a sidewalk.
+        // Keep each continuous walker on its own outer pavement segment.
+        if (p.pos > -14.0f && p.pos < 14.0f) {
+            p.pos = (p.dir > 0) ? 14.0f : -14.0f;
+            p.dir = -p.dir;
+        }
+        if (p.pos >= 70.0f) { p.pos = 70.0f; p.dir = -1; }
+        if (p.pos <= -70.0f) { p.pos = -70.0f; p.dir = 1; }
+        p.anim += dt * 5.0f;
+    }
+}
+// These checks prevent pedestrians from stepping onto a crosswalk while
+// a vehicle is still passing through that exact crossing.
+static bool junctionClear();
+static bool allTrafficStoppedForWalk();
+
+static bool crosswalkClear(int cw) {
+    (void)cw;
+    // All cars, buses and trucks must be stationary and outside the junction.
+    return allTrafficStoppedForWalk();
+}
+
 static void updatePeds(float dt) {
+    // Keep the correct traffic axis blocked while people are on a crossing.
     pedBlock[0] = pedBlock[1] = false;
-    for (int i = 0; i < 8; i++) if (peds[i].state == 1) pedBlock[peds[i].cw < 2 ? 1 : 0] = true;
-    bool go = walkPhase() && phaseT > 0.8f;
+    for (int i = 0; i < 8; i++) {
+        if (peds[i].state == 1)
+            pedBlock[0] = pedBlock[1] = true;
+    }
+
+    // Pedestrians may START only in the dedicated all-red WALK phase.
+    // Wait until the junction and their own crossing are completely clear.
+    bool walkAllowed = walkPhase() && phaseT > 0.8f && allTrafficStoppedForWalk();
     for (int i = 0; i < 8; i++) {
         Ped &p = peds[i];
         if (p.state == 0) {
-            if (go && p.ready) { p.state = 1; p.ready = false; p.dirW = (p.t < 0) ? 1 : -1; }
+            if (walkAllowed && p.ready && crosswalkClear(p.cw)) {
+                p.state = 1;
+                p.ready = false;
+                p.dirW = (p.t < 0.0f) ? 1.0f : -1.0f;
+            }
         } else {
-            float sp = (accState != ACC_NONE) ? 4.2f : p.spd;
-            p.t += p.dirW * sp * dt; p.anim += dt * 7.5f;
-            if (p.dirW * p.t >= 7.9f) { p.t = p.dirW * 7.9f; p.state = 0; }
+            // Finish the crossing continuously. Traffic remains stopped
+            // until the pedestrian reaches the far sidewalk.
+            p.t += p.dirW * p.spd * dt;
+            p.anim += dt * 7.5f;
+            if (p.dirW * p.t >= 12.8f) {
+                p.t = p.dirW * 12.8f;
+                p.state = 0;
+            }
         }
+    }
+
+    // Refresh occupancy after state changes so vehicles stop this same frame.
+    pedBlock[0] = pedBlock[1] = false;
+    for (int i = 0; i < 8; i++) {
+        if (peds[i].state == 1)
+            pedBlock[0] = pedBlock[1] = true;
     }
 }
 
@@ -292,7 +510,7 @@ static const float AMB_Z = 0.9f, AMB_STOP = -4.5f;
 static bool ambPose(float T, float &x, float &z) {
     z = AMB_Z; x = -200.0f;
     if (T < tl.dispatch) return false;
-    if (T < tl.arrive) { float s = (T - tl.dispatch) / (tl.arrive - tl.dispatch); x = -50.0f + (50.0f + AMB_STOP) * (1 - powf(1 - s, 1.6f)); return true; }
+    if (T < tl.arrive) { float s = (T - tl.dispatch) / (tl.arrive - tl.dispatch); x = -95.0f + (95.0f + AMB_STOP) * (1 - powf(1 - s, 1.6f)); return true; }
     if (T < tl.depart) { x = AMB_STOP; return true; }
     float tau = T - tl.depart; x = AMB_STOP + 2.0f * tau * tau; return x < 100.0f;
 }
@@ -301,71 +519,46 @@ static bool ambPose(float T, float &x, float &z) {
 static std::vector<short> gAudio;
 static const int SR = 22050;
 static float sirenAmp(float t) {
-    if (t < tl.dispatch) return 0.0f;
-    if (t < tl.arrive) {
-        float s = (t - tl.dispatch) / (tl.arrive - tl.dispatch);
-        return 0.20f + 0.20f * s;
-    }
-    if (t < tl.depart) return 0.40f;
-    float fade = (t - tl.depart) / 5.0f;
-    return fade < 1.0f ? 0.40f * (1.0f - fade) : 0.0f;
+    if (t < tl.dispatch) return 0;
+    if (t < tl.arrive) { float s = (t - tl.dispatch) / (tl.arrive - tl.dispatch); return 0.03f + 0.30f * s * s; }
+    if (t < tl.depart) return 0.30f;
+    float k = (t - tl.depart) / 8.0f; return k < 1 ? 0.30f * (1 - k) : 0.0f;
 }
-
-// Layered vehicle collision + glass/metal debris + a two-tone emergency siren.
-// No synthetic crying/yelling voices are used.
 static void renderAudio() {
-    int N = (int)((tl.depart + 6.0f) * SR);
+    int N = (int)((tl.depart + 9.0f) * SR);
     std::vector<float> m(N, 0.0f);
-    unsigned int seed = 0x5A17C3u;
-    float lowNoise = 0.0f, midNoise = 0.0f;
-    int impact = (int)(tl.impact * SR);
-
-    // Main collision: sharp broadband crack, heavy low-frequency body impact,
-    // followed by rattling metal and several small glass-like tinkles.
-    for (int i = impact; i < N && i < impact + (int)(2.4f * SR); ++i) {
-        float t = (i - impact) / (float)SR;
-        seed = seed * 1664525u + 1013904223u;
+    unsigned int seed = 12345;
+    // crash : noise burst + low thump + metal ring + glass
+    int i0 = (int)(tl.impact * SR);
+    for (int i = i0; i < N && i < i0 + (int)(1.2f * SR); i++) {
+        float n = (i - i0) / (float)SR; seed = seed * 1664525u + 1013904223u;
         float noise = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
-        lowNoise += 0.055f * (noise - lowNoise);
-        midNoise += 0.24f * (noise - midNoise);
-        float body = 0.82f * expf(-t * 3.8f) * (0.72f * lowNoise + 0.28f * sinf(2.0f * PI * 58.0f * t));
-        float crack = 0.44f * expf(-t * 25.0f) * noise;
-        float metalEnv = (t > 0.10f) ? expf(-(t - 0.10f) * 3.0f) : 0.0f;
-        float metal = metalEnv * (0.11f * sinf(2.0f * PI * 410.0f * t) + 0.07f * sinf(2.0f * PI * 735.0f * t));
-        float glass = 0.0f;
-        const float hitT[4] = {0.22f, 0.39f, 0.57f, 0.81f};
-        for (int k = 0; k < 4; ++k) {
-            float g = t - hitT[k];
-            if (g >= 0.0f && g < 0.24f) {
-                float f = 1850.0f + 420.0f * k;
-                glass += 0.095f * expf(-g * 17.0f) * (sinf(2.0f * PI * f * g) + 0.35f * sinf(2.0f * PI * (f * 1.47f) * g));
-            }
+        m[i] += exp(-n * 5.0f) * (0.55f * noise + 0.5f * sinf(2 * PI * 62.0f * n)) * 0.9f;
+        m[i] += sinf(2 * PI * (950.0f - 500.0f * n) * n) * exp(-n * 8.0f) * 0.25f;
+        if (n > 0.28f) { float g = n - 0.28f; m[i] += noise * exp(-g * 14.0f) * 0.25f * sinf(2 * PI * 3100.0f * g); }
+    }
+    // crying / wailing voices (synthetic tones, NOT a recorded human voice)
+    const float base[3] = { 430.0f, 560.0f, 350.0f }, vs[3] = { 0.6f, 1.5f, 2.3f };
+    for (int v = 0; v < 3; v++) {
+        float ph = 0; int a = (int)((tl.impact + vs[v]) * SR), b = (int)(tl.load * SR);
+        for (int i = a; i < N && i < b; i++) {
+            float t = (i - a) / (float)SR, cyc = 1.5f + 0.2f * v, u = fmodf(t, cyc) / cyc;
+            float env = powf(sinf(PI * u), 0.8f) * 0.10f;
+            float f = base[v] * (1.0f + 0.30f * (1 - u)) + 12.0f * sinf(2 * PI * 6.0f * t);
+            ph += 2 * PI * f / SR;
+            m[i] += (sinf(ph) + 0.5f * sinf(2 * ph) + 0.3f * sinf(3 * ph)) * env;
         }
-        m[i] += body + crack + 0.20f * midNoise * metalEnv + metal + glass;
     }
-
-    // A realistic rising/falling emergency wail: alternating high/low pitch,
-    // with a slight second harmonic to give the siren a fuller vehicle-speaker tone.
-    float phaseSiren = 0.0f;
-    for (int i = (int)(tl.dispatch * SR); i < N; ++i) {
-        float t = i / (float)SR;
-        float amp = sirenAmp(t);
-        if (amp <= 0.0f) continue;
-        float cycle = fmodf(t - tl.dispatch, 1.65f) / 1.65f;
-        float sweep = 0.5f - 0.5f * cosf(2.0f * PI * cycle);
-        float freq = 660.0f + 520.0f * sweep;
-        phaseSiren += 2.0f * PI * freq / SR;
-        float tone = sinf(phaseSiren) + 0.22f * sinf(2.0f * phaseSiren);
-        m[i] += amp * tone;
+    // siren
+    float ph = 0;
+    for (int i = (int)(tl.dispatch * SR); i < N; i++) {
+        float t = i / (float)SR, a = sirenAmp(t); if (a <= 0) continue;
+        float f = 700.0f + 400.0f * (0.5f - 0.5f * cosf(2 * PI * t / 1.5f));
+        ph += 2 * PI * f / SR;
+        m[i] += (sinf(ph) + 0.35f * sinf(2 * ph)) * a;
     }
-
-    // Soft limiter prevents harsh digital clipping while keeping the impact audible.
     gAudio.assign(N, 0);
-    for (int i = 0; i < N; ++i) {
-        float x = m[i] * 1.35f;
-        x = x / (1.0f + 0.38f * fabsf(x));
-        gAudio[i] = (short)(clampf(x, -1.0f, 1.0f) * 28500.0f);
-    }
+    for (int i = 0; i < N; i++) gAudio[i] = (short)(clampf(m[i], -1.0f, 1.0f) * 26000.0f);
 }
 #ifdef _WIN32
 static std::vector<unsigned char> gPlayBuf;
@@ -383,13 +576,37 @@ static void audioStart(float fromT) {
     PlaySoundA((LPCSTR)&gPlayBuf[0], NULL, SND_MEMORY | SND_ASYNC);
 }
 static void audioStartAccident() {
-    // Built-in audio contains the crash impact and the ambulance siren.
     audioStart(0.0f);
+}
+
+// Speak the short emergency dialogue using the Windows built-in speech voice.
+// This makes the dialogue bubbles audible; no extra sound file is required.
+static float lastVoiceAt = -100.0f;
+static void speakAccidentLine(float t) {
+    if (t < tl.cry || t - lastVoiceAt < 4.5f) return;
+    lastVoiceAt = t;
+    const char *line;
+    int n = ((int)((t - tl.cry) / 4.5f)) % 4;
+    if (n == 0) line = "Help! Somebody help!";
+    else if (n == 1) line = "Please hurry. Call an ambulance!";
+    else if (n == 2) line = "Is he alive? Please wake up!";
+    else line = "Ambulance, come quickly!";
+    char cmd[700];
+    sprintf(cmd,
+        "powershell.exe -NoProfile -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Speech; $v=New-Object System.Speech.Synthesis.SpeechSynthesizer; $v.Rate=0; $v.Volume=100; $v.Speak('%s'); $v.Dispose()\"",
+        line);
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi)); si.cb = sizeof(si);
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
 }
 #else
 static void audioStop() {}
 static void audioStart(float) {}
 static void audioStartAccident() {}
+static void speakAccidentLine(float) {}
 #endif
 
 // ---- accident control -------------------------------------------------
@@ -410,7 +627,21 @@ static int pickLead(int lane) {      // vehicle of this lane nearest to its stop
 static bool junctionClear() {
     for (int i = 0; i < NV; i++) {
         const Veh &v = veh[i];
-        if (v.pos - v.len / 2 < 7.6f && v.pos + v.len / 2 > -7.6f) return false;
+        if (vehicleInsideJunction(v)) return false;
+    }
+    return true;
+}
+// Pedestrians may enter only after every traffic lane has fully stopped
+// and the central junction is empty. This prevents late-cycle crossings.
+static bool allTrafficStoppedForWalk() {
+    // Do not release pedestrians until the entire intersection and the
+    // approaches up to the zebra crossings are clear, not merely the centre.
+    if (!junctionClear()) return false;
+    for (int i = 0; i < NV; i++) {
+        const Veh &v = veh[i];
+        if (v.actor) continue;
+        if (v.speed > 0.05f) return false;
+        if (vehicleInsideJunction(v)) return false;
     }
     return true;
 }
@@ -446,7 +677,7 @@ static void startAccident() {
     if (accState != ACC_NONE) return;
     accState = ACC_PENDING; pendT = 0;
     sYaw = dYaw; sPitch = dPitch; sDist = dDist; sTX = dTX; sTZ = dTZ; camUserOverride = false;
-    if (autoCam) { dYaw = 22; dPitch = 48; dDist = 30; dTX = 0.0f; dTZ = -2.0f; }
+    if (autoCam) { dYaw = 18; dPitch = 48; dDist = 25; dTX = 2.0f; dTZ = -3.8f; }
 }
 static void launchActors() {
     int a = pickLead(0), b = pickLead(2);
@@ -511,21 +742,21 @@ static bool bysWalking(int i) {
 }
 struct Team { bool vis, moving, onStr, patVis; float x, z, yaw, strY; };
 static Team teamPose(float T) {
-    Team t; t.vis = false; t.moving = false; t.onStr = false; t.patVis = true; t.x = t.z = 0; t.yaw = 0; t.strY = 0.85f;
-    if (T < tl.walk) return t;
+    Team t; t.vis = false; t.moving = false; t.onStr = false; t.patVis = false; t.x = t.z = 0; t.yaw = 0; t.strY = 0.85f;
+    if (T < tl.walk) { t.patVis = true; return t; }
     if (T < tl.lift) {
         float u = sstep((T - tl.walk) / (tl.lift - tl.walk));
-        t.vis = true; t.moving = u < 0.98f; t.x = mixf(-4.0f, PAT_X, u); t.z = mixf(-1.15f, PAT_Z, u); t.yaw = 0; return t;
+        t.vis = true; t.patVis = true; t.moving = u < 0.98f; t.x = mixf(-4.0f, PAT_X, u); t.z = mixf(-1.15f, PAT_Z, u); t.yaw = 0; return t;
     }
     if (T < tl.carry) {
         float u = (T - tl.lift) / (tl.carry - tl.lift);
-        t.vis = true; t.x = PAT_X; t.z = PAT_Z; t.yaw = 180;
+        t.vis = true; t.patVis = true; t.x = PAT_X; t.z = PAT_Z; t.yaw = 180;
         t.strY = u < 0.5f ? mixf(0.85f, 0.25f, u * 2) : mixf(0.25f, 0.85f, (u - 0.5f) * 2); t.onStr = u >= 0.5f; return t;
     }
     if (T < tl.load) {
         float u = (T - tl.carry) / (tl.load - tl.carry);
         float L1 = fabsf(-10.6f - PAT_X), L2 = 1.5f + 0.9f + 0.3f, tot = L1 + L2, d = u * tot;
-        t.vis = true; t.moving = true; t.onStr = true; t.yaw = 180;
+        t.vis = true; t.patVis = true; t.moving = true; t.onStr = true; t.yaw = 180;
         if (d < L1) { float k = d / L1; t.x = mixf(PAT_X, -10.6f, k); t.z = mixf(PAT_Z, -1.4f, k); }
         else { float k = (d - L1) / L2; t.x = -10.6f; t.z = mixf(-1.4f, AMB_Z, k); }
         return t;
@@ -542,10 +773,9 @@ static Team teamPose(float T) {
 //  update
 // ---------------------------------------------------------------------
 static void resetSim() {
-    initVehicles(); initPeds(); bysSetup(); pts.clear();
+    initVehicles(); initPeds(); initSidewalkPeds(); bysSetup(); pts.clear();
     accState = ACC_NONE; accT = 0; phase = 0; phaseT = 0; accidentCount = 0; paused = false; audioStop();
     dYaw = 18; dPitch = 34; dDist = 52; dTX = 0; dTZ = 0;
-    camUserOverride = false;
 }
 static void stepSim(float rdt) {
     realTime += rdt;
@@ -559,9 +789,21 @@ static void stepSim(float rdt) {
 
     if (paused) return;
     float dt = rdt * simSpeed;
+    updateSidewalkPeds(dt);
     if (accState == ACC_NONE) {
         phaseT += dt;
-        if (phaseT >= phaseDur(phase)) { phaseT = 0; phase = (phase + 1) % 6; if (phase == 2 || phase == 5) for (int i = 0; i < 8; i++) peds[i].ready = true; }
+        if (phaseT >= phaseDur(phase)) {
+            // Never turn traffic green while a pedestrian is still on the road.
+            // Extend the all-red WALK phase until the last person reaches the sidewalk.
+            if ((phase == 2 || phase == 5) && pedsOnRoad()) {
+                phaseT = phaseDur(phase); // hold WALK / all-red until every pedestrian is off the road
+            } else {
+                phaseT = 0;
+                phase = (phase + 1) % 6;
+                if (phase == 2 || phase == 5)
+                    for (int i = 0; i < 8; i++) peds[i].ready = true;
+            }
+        }
     }
     updatePeds(dt);
     updateVehicles(dt);
@@ -573,6 +815,7 @@ static void stepSim(float rdt) {
         if (ok) launchActors();
     } else if (accState == ACC_RUN) {
         float prev = accT; accT += rdt;
+        speakAccidentLine(accT);
         if (prev < tl.impact && accT >= tl.impact) { spawnSparks(3.2f, 0.9f, -3.8f, 70); }
         if (accT >= tl.impact && accT < tl.clear) {
             static float emit = 0; emit += rdt * 16.0f;
@@ -586,11 +829,15 @@ static void stepSim(float rdt) {
                 }
             }
         }
-        // Keep the camera fixed on the road intersection and accident,
-        // instead of following the ambulance from far outside the scene.
+        // auto camera follows the ambulance so it is always visible
         if (autoCam && !camUserOverride) {
-            dTX = 0.0f; dTZ = -2.0f;
-            dYaw = 22; dPitch = 48; dDist = 30;
+            float ax, az;
+            // Keep the accident in a close view; do not zoom out to show the whole city.
+            dTX = 2.0f;
+            dTZ = -3.8f;
+            dYaw = 18;
+            dPitch = 48;
+            dDist = 25;
         }
         updateBystanders(rdt);
         if (accT >= tl.end) endAccident();
@@ -621,14 +868,10 @@ static void initCity() {
     }
 }
 static void drawGround() {
-    float night = 1.0f - dayLevel;
-    col(mixf(0.42f, 0.13f, night), mixf(0.74f, 0.22f, night), mixf(0.34f, 0.20f, night));
-    flat(0, 0, 400, 400, -0.05f);                                                  // grass
-    float w0 = mixf(0.50f, 0.30f, rainAmt);
-    w0 = mixf(w0, 0.22f, night);                                        // wet road is darker
+    col(0.42f, 0.74f, 0.34f); flat(0, 0, 400, 400, -0.05f);                        // grass
+    float w0 = mixf(0.50f, 0.30f, rainAmt);                                        // wet road is darker
     col(w0, w0 + 0.01f, w0 + 0.05f); flat(0, 0, 2 * (WORLD + 14), 14, 0.0f); flat(0, 0, 14, 2 * (WORLD + 14), 0.0f);   // roads
     float p0 = mixf(0.74f, 0.55f, rainAmt);
-    p0 = mixf(p0, 0.34f, night);
     col(p0, p0 - 0.02f, p0 - 0.08f);                                               // pavements
     for (int sx = -1; sx <= 1; sx += 2) for (int sz = -1; sz <= 1; sz += 2) {
         float w = WORLD + 14 - 7, cx = sx * (7 + w / 2), cz = sz * (7 + w / 2);
@@ -659,7 +902,7 @@ static void drawMarkings() {
     }
 }
 static void winColor(bool night, int h) {
-    if (night) { if (h % 5 != 0) col(1.0f, 0.72f, 0.34f); else col(0.10f, 0.16f, 0.24f); }
+    if (night) { if (h % 4 != 0) col(1.0f, 0.88f, 0.45f); else col(0.30f, 0.38f, 0.50f); }
     else col(0.50f, 0.76f, 0.92f);
 }
 static void drawBuildings() {
@@ -740,9 +983,8 @@ static void streetLight(float x, float z, float dx, float dz) {
     if (isNight()) {
         glowOn(1.0f, 0.92f, 0.60f); ball(bx, 7.3f, bz, 0.38f); glowOff();
         glDisable(GL_LIGHTING); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE); glDepthMask(GL_FALSE);
-        glColor4f(1.0f, 0.78f, 0.38f, 0.075f); flat(bx, bz, 12.0f, 12.0f, 0.055f);
-        glColor4f(1.0f, 0.84f, 0.48f, 0.11f); flat(bx, bz, 7.5f, 7.5f, 0.060f);
-        glColor4f(1.0f, 0.92f, 0.65f, 0.16f); ball(bx, 7.3f, bz, 0.72f);
+        glColor4f(1.0f, 0.92f, 0.55f, 0.26f); flat(bx, bz, 9, 9, 0.06f);
+        glColor4f(1.0f, 0.92f, 0.55f, 0.35f); ball(bx, 7.3f, bz, 0.9f);
         glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
     } else { col(0.95f, 0.95f, 0.85f); ball(bx, 7.3f, bz, 0.38f); }
 }
@@ -778,10 +1020,10 @@ static void signalHead(float x, float z, float fx, float fz, int state, bool wal
 static void rainBeacon(float x, float z) {
     if (!isRainy()) return;
     col(0.15f, 0.15f, 0.17f); cyl(x, 7.65f, z, 0.06f, 0.06f, 0.35f);
-    bool on = (((int)(realTime * 3.0f)) & 1) != 0;
-    if (on) glowOn(1.0f, 0.78f, 0.05f); else { glowOff(); col(0.30f, 0.22f, 0.03f); }
-    ball(x, 8.2f, z, 0.42f); glowOff();
-    if (on) halo(x, 8.2f, z, 1.35f, 1.0f, 0.72f, 0.05f, 0.55f);
+    bool on = (((int)(realTime * 2.5f)) & 1) != 0;
+    if (on) glowOn(1.0f, 0.78f, 0.10f); else { glowOff(); col(0.35f, 0.28f, 0.05f); }
+    ball(x, 8.2f, z, 0.32f); glowOff();
+    if (on) halo(x, 8.2f, z, 1.0f, 1.0f, 0.78f, 0.10f, 0.30f);
 }
 static void drawSignals() {
     int h = sigState(0), v = sigState(1); bool w = walkPhase() && phaseT > 0.8f;
@@ -1009,9 +1251,22 @@ static void addBubble(float x, float y, float z, const char *t, int c) {
 }
 static void drawPeople() {
     bubbles.clear();
-    for (int i = 0; i < 8; i++) {                                    // crossing pedestrians
-        const Ped &p = peds[i]; float x, z; pedXZ(p, x, z);
-        float lift = 0.18f * clampf((fabsf(p.t) - 6.9f) / 0.6f, 0, 1);
+    // People keep walking along the pavement while vehicle signals change.
+    for (int i = 0; i < 8; i++) {
+        const WalkPed &p = sidewalkPeds[i];
+        float x = p.axis == 0 ? p.pos : p.side * 10.8f;
+        float z = p.axis == 0 ? p.side * 10.8f : p.pos;
+        float yaw = p.axis == 0 ? (p.dir > 0 ? 0.0f : 180.0f) : (p.dir > 0 ? -90.0f : 90.0f);
+        Look L; for (int k = 0; k < 3; k++) L.sh[k] = p.sh[k];
+        L.pa[0] = 0.22f; L.pa[1] = 0.25f; L.pa[2] = 0.42f; L.skin = p.skin; L.vest = false;
+        drawHuman(x, 0.18f, z, yaw, L, M_WALK, p.anim);
+    }
+    for (int i = 0; i < 8; i++) {                                    // signal-controlled crossing pedestrians
+        const Ped &p = peds[i];
+        float x, z; pedXZ(p, x, z);
+        // Waiting people remain on the pavement outside the curb.
+        // They enter the zebra crossing only after the all-red WALK gate opens.
+        float lift = 0.18f * clampf((fabsf(p.t) - 11.0f) / 1.0f, 0, 1);
         Look L; for (int k = 0; k < 3; k++) L.sh[k] = p.sh[k]; L.pa[0] = 0.22f; L.pa[1] = 0.25f; L.pa[2] = 0.45f; L.skin = p.skin; L.vest = false;
         drawHuman(x, lift, z, pedYaw(p), L, p.state == 1 ? M_WALK : M_STAND, p.anim);
     }
@@ -1025,19 +1280,19 @@ static void drawPeople() {
         float lift = (fabsf(b.x) > 7.0f && fabsf(b.z) > 7.0f) ? 0.18f : 0.0f;
         drawHuman(b.x, lift, b.z, yaw, b.look, mode, b.anim);
         if (accState == ACC_RUN && T > tl.cry && T < tl.disperse && mode == b.role) {
-            int ph = ((int)(T * 0.6f + i)) % 2;
+            int ph = ((int)(T * 0.35f + i)) % 2;
             const char *txt = 0;
             if (b.role == M_SHOUT) txt = ph ? "Help! Somebody help!" : "Please hurry!";
             else if (b.role == M_PHONE) txt = ph ? "Hello? Ambulance!" : "Come quickly, accident!";
             else if (b.role == M_HEAD) txt = ph ? "My head... oh no" : "Is he alive?!";
-            else txt = (i == 0) ? (ph ? "Stay with us!" : "Help is coming!") : (ph ? "Call an ambulance!" : "Please help!");
+            else txt = (i == 0) ? (ph ? "Please wake up..." : "*sobbing*") : (ph ? "Oh God... *crying*" : "Somebody save him!");
             addBubble(b.x, 2.5f, b.z, txt, b.role == M_SHOUT || b.role == M_PHONE ? 1 : 0);
         }
     }
     if (accState == ACC_RUN && T >= tl.impact) {                     // injured person + paramedics
         Team tm = teamPose(T);
         Look pl; pl.sh[0] = 0.35f; pl.sh[1] = 0.65f; pl.sh[2] = 0.95f; pl.pa[0] = 0.25f; pl.pa[1] = 0.25f; pl.pa[2] = 0.35f; pl.skin = 1; pl.vest = false;
-        if (tm.patVis) {
+        if (tm.patVis && T < tl.depart) {
             if (tm.onStr) drawHuman(tm.x + 0.9f, tm.strY + 0.22f, tm.z, 0, pl, M_LYING, 0);
             else drawHuman(PAT_X + 0.85f, 0.27f, PAT_Z, 0, pl, M_LYING, 0);
         }
@@ -1140,7 +1395,7 @@ static const char *stageText() {
     if (T < tl.lift) return "Paramedics reach the injured person";
     if (T < tl.carry) return "Paramedics lift the patient onto the stretcher";
     if (T < tl.load) return "Carrying the patient to the ambulance";
-    if (T < tl.depart) return "Patient loaded";
+    if (T < tl.depart) return "Patient secured inside ambulance";
     if (T < tl.disperse) return "Ambulance leaving for the hospital";
     if (T < tl.clear) return "Crowd dispersing, wreck being cleared";
     return "Scene cleared - traffic resuming";
@@ -1227,7 +1482,7 @@ static void drawHUD() {
     // control bar
     glColor4f(1, 1, 1, 0.88f); rect(0, 0, (float)winW, 30);
     glColor3f(0.12f, 0.16f, 0.30f);
-    text(14, 10, "P pause | N day/night | W rain + yellow caution | +/- speed | A accident | R reset | C auto-cam | arrows/mouse orbit | Z X/wheel zoom | ESC exit", GLUT_BITMAP_HELVETICA_12);
+    text(14, 10, "P pause | N day/night | W rain | +/- speed | A accident | R reset | C auto-cam | arrows/mouse orbit | Z X/wheel zoom | ESC exit", GLUT_BITMAP_HELVETICA_12);
 
     glEnable(GL_DEPTH_TEST); glEnable(GL_LIGHTING); glDisable(GL_BLEND);
     glMatrixMode(GL_PROJECTION); glPopMatrix(); glMatrixMode(GL_MODELVIEW); glPopMatrix();
@@ -1238,7 +1493,7 @@ static void drawHUD() {
 // ---------------------------------------------------------------------
 static void display() {
     float d = dayLevel, r = rainAmt;
-    float sky[3] = { mixf(0.035f, 0.55f, d), mixf(0.075f, 0.82f, d), mixf(0.19f, 0.97f, d) };
+    float sky[3] = { mixf(0.03f, 0.55f, d), mixf(0.05f, 0.82f, d), mixf(0.14f, 0.97f, d) };
     float gr = mixf(0.10f, 0.70f, d);
     for (int i = 0; i < 3; i++) sky[i] = mixf(sky[i], gr, r * 0.6f);
     glViewport(0, 0, winW, winH);
@@ -1252,16 +1507,23 @@ static void display() {
     drawSky();                                                                   // stars + moon (night only)
 
     // day: bright sun | night: dim bluish moonlight (clearly dark)
-    GLfloat amb[4] = { mixf(0.20f, 0.60f, d) * (1 - 0.12f * r), mixf(0.22f, 0.60f, d) * (1 - 0.12f * r), mixf(0.32f, 0.60f, d) * (1 - 0.12f * r), 1 };
-    GLfloat dif[4] = { mixf(0.28f, 0.82f, d) * (1 - 0.22f * r), mixf(0.30f, 0.80f, d) * (1 - 0.22f * r), mixf(0.42f, 0.72f, d) * (1 - 0.22f * r), 1 };
+    GLfloat amb[4] = { mixf(0.17f, 0.60f, d) * (1 - 0.10f * r), mixf(0.20f, 0.60f, d) * (1 - 0.10f * r), mixf(0.34f, 0.60f, d) * (1 - 0.10f * r), 1 };
+    GLfloat dif[4] = { mixf(0.18f, 0.82f, d) * (1 - 0.25f * r), mixf(0.22f, 0.80f, d) * (1 - 0.25f * r), mixf(0.40f, 0.72f, d) * (1 - 0.25f * r), 1 };
     GLfloat pos[4] = { -0.4f, 1.0f, 0.5f, 0.0f }, zero[4] = { 0, 0, 0, 1 };
     glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb); glLightfv(GL_LIGHT0, GL_AMBIENT, zero);
     glLightfv(GL_LIGHT0, GL_DIFFUSE, dif); glLightfv(GL_LIGHT0, GL_POSITION, pos);
     GLfloat fc[4] = { sky[0], sky[1], sky[2], 1 };
-    glEnable(GL_FOG); glFogi(GL_FOG_MODE, GL_EXP2); glFogfv(GL_FOG_COLOR, fc); glFogf(GL_FOG_DENSITY, 0.0012f + 0.0045f * r);
+    glEnable(GL_FOG); glFogi(GL_FOG_MODE, GL_EXP2); glFogfv(GL_FOG_COLOR, fc); glFogf(GL_FOG_DENSITY, 0.0020f + 0.006f * r);
     glEnable(GL_LIGHTING); glEnable(GL_LIGHT0); glEnable(GL_COLOR_MATERIAL); glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 
-    drawGround(); drawMarkings(); drawBuildings(); drawTrees(); drawLights(); drawSignals();
+    drawGround();
+    drawMarkings();
+    if (accState == ACC_NONE) {
+        drawBuildings();
+        drawTrees();
+        drawLights();
+    }
+    drawSignals();
     for (int i = 0; i < NV; i++) drawVehicle(i);
     if (accState == ACC_RUN) drawAmbulance(accT);
     drawPeople(); drawAccidentExtras(); drawParticles(); drawRain();
