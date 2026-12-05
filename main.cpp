@@ -4,11 +4,11 @@
 //
 //  Linker options (Code::Blocks -> Linker settings -> Other linker options):
 //        -lfreeglut -lopengl32 -lglu32 -lwinmm -lgdi32
-//  Linux:   g++ SmartCity3D_Fixed.cpp -o city -lglut -lGLU -lGL
+//  Linux:   g++ SmartCity3D_Final.cpp -o city -lglut -lGLU -lGL
 //
 //  CONTROLS
 //    P  pause / resume          N  day / night          W  sunny / rain
-//    +  -  traffic speed        A  ACCIDENT + AMBULANCE rescue sequence
+//    +  -  traffic speed        A  ACCIDENT + AMBULANCE + POLICE sequence
 //    R  reset                   C  auto-camera on/off
 //    Arrows / mouse drag = orbit,  Z X / mouse wheel = zoom,  1 2 3 = camera presets
 //    ESC exit
@@ -31,6 +31,7 @@
 static const float PI = 3.14159265f;
 static const float LANE = 3.5f;        // lane centre offset
 static const float STOPD = 15.5f;      // stop before zebra crossing; keep vehicle bumpers clear of pedestrians
+static const float PED_EDGE = 8.6f;    // pedestrians wait here (on the pavement, just behind the curb)
 static const float WORLD = 78.0f;      // vehicles wrap at +-WORLD
 static const int   NRAIN = 700;
 static const int   NSTAR = 320;
@@ -50,7 +51,7 @@ struct Veh {
     float pedal;
 };
 struct Ped { int cw; float lat, t; int dirW, state; bool ready; float anim, spd; int skin; float sh[3]; };
-struct Look { float sh[3]; float pa[3]; int skin; bool vest; };
+struct Look { float sh[3]; float pa[3]; int skin; bool vest; bool cap = false; };
 struct WalkPed { float pos, anim; int axis, side, dir, skin; float sh[3]; };
 struct Bys {
     float sx, sz, tx, tz, x, z, yaw; int role; float anim, delay; Look look; bool visible;
@@ -59,7 +60,10 @@ struct Pt { float x, y, z, vx, vy, vz, life, maxlife; int kind; };   // 0 spark 
 struct Bld { float x, z, w, d, h, r, g, b; };
 struct Bubble { float x, y, z; char txt[48]; int col; };
 struct Act { int idx; float p0, d, c1; float ix, iz, iyaw, fx, fz, fyaw; };
-struct TL { float impact, cry, dispatch, arrive, walk, lift, carry, load, depart, disperse, clear, end, fireOut; };
+struct TL {
+    float impact, cry, dispatch, arrive, walk, lift, carry, load, depart, disperse, clear, end, fireOut;
+    float polDispatch, polArrive, polOut, polBoard, polDepart;       // police timeline
+};
 
 static const int NV = 20;
 static Veh veh[NV];
@@ -288,11 +292,9 @@ static void updateVehicles(float dt) {
             float stopDistance = -STOPD - frontAlong;
             bool mustStop = false;
 
-            // If anyone is on a crossing, keep every vehicle stopped, including
-            // vehicles that were already beyond the stop line. The crossing
-            // phase cannot release until all pedestrians reach the far sidewalk.
-            if (pedsOnRoad()) mustStop = true;
-
+            // Only vehicles that have NOT yet reached the stop line are held back.
+            // (Vehicles already past the line keep moving and clear the road, so the
+            //  crossing becomes free and pedestrians can walk.)
             if (stopDistance > 0.0f) {
                 int light = sigState(axis);
 
@@ -409,7 +411,7 @@ static void initPeds() {
                                         {0.75f,0.50f,0.90f}, {0.98f,0.60f,0.30f}, {0.30f,0.80f,0.85f}, {0.90f,0.35f,0.35f} };
     for (int i = 0; i < 8; i++) {
         Ped &p = peds[i]; p.cw = i / 2; p.lat = (i % 2 == 0) ? -0.9f : 0.9f;
-        p.t = (i % 2 == 0) ? -12.8f : 12.8f; p.dirW = (i % 2 == 0) ? 1 : -1;
+        p.t = (i % 2 == 0) ? -PED_EDGE : PED_EDGE; p.dirW = (i % 2 == 0) ? 1 : -1;
         p.state = 0; p.ready = false; p.anim = frand(0, 6); p.spd = 2.9f; p.skin = i % 3;
         for (int k = 0; k < 3; k++) p.sh[k] = shirts[i][k];
     }
@@ -432,7 +434,7 @@ static void initSidewalkPeds() {
 static void updateSidewalkPeds(float dt) {
     for (int i = 0; i < 8; i++) {
         WalkPed &p = sidewalkPeds[i];
-        p.pos += p.dir * 1.35f * dt;
+        p.pos += p.dir * 1.5f * dt;
 
         // The centre from -14 to +14 is a road/junction, NOT a sidewalk.
         // Keep each continuous walker on its own outer pavement segment.
@@ -445,54 +447,38 @@ static void updateSidewalkPeds(float dt) {
         p.anim += dt * 5.0f;
     }
 }
-// These checks prevent pedestrians from stepping onto a crosswalk while
-// a vehicle is still passing through that exact crossing.
 static bool junctionClear();
-static bool allTrafficStoppedForWalk();
 
-static bool crosswalkClear(int cw) {
-    (void)cw;
-    // All cars, buses and trucks must be stationary and outside the junction.
-    return allTrafficStoppedForWalk();
+// WALK signal: ON while people are crossing, or when the all-red walk phase is
+// running and no vehicle is inside the junction / crossing zone any more.
+static bool walkSignalOn() {
+    return pedsOnRoad() || (walkPhase() && phaseT > 1.0f && junctionClear());
 }
 
 static void updatePeds(float dt) {
-    // Keep the correct traffic axis blocked while people are on a crossing.
-    pedBlock[0] = pedBlock[1] = false;
-    for (int i = 0; i < 8; i++) {
-        if (peds[i].state == 1)
-            pedBlock[0] = pedBlock[1] = true;
-    }
-
-    // Pedestrians may START only in the dedicated all-red WALK phase.
-    // Wait until the junction and their own crossing are completely clear.
-    bool walkAllowed = walkPhase() && phaseT > 0.8f && allTrafficStoppedForWalk();
+    // GATE: pedestrians may start crossing in the all-red walk phase as soon as
+    // the junction and the zebra crossings are free of moving vehicles.
+    bool gate = walkPhase() && phaseT > 1.0f && junctionClear();
     for (int i = 0; i < 8; i++) {
         Ped &p = peds[i];
         if (p.state == 0) {
-            if (walkAllowed && p.ready && crosswalkClear(p.cw)) {
+            if (gate && p.ready) {
                 p.state = 1;
                 p.ready = false;
-                p.dirW = (p.t < 0.0f) ? 1.0f : -1.0f;
+                p.dirW = (p.t < 0.0f) ? 1 : -1;
             }
         } else {
-            // Finish the crossing continuously. Traffic remains stopped
-            // until the pedestrian reaches the far sidewalk.
-            p.t += p.dirW * p.spd * dt;
+            float sp = (accState != ACC_NONE) ? 4.2f : p.spd;       // hurry if an accident starts
+            p.t += p.dirW * sp * dt;
             p.anim += dt * 7.5f;
-            if (p.dirW * p.t >= 12.8f) {
-                p.t = p.dirW * 12.8f;
+            if (p.dirW * p.t >= PED_EDGE) {
+                p.t = p.dirW * PED_EDGE;
                 p.state = 0;
             }
         }
     }
-
-    // Refresh occupancy after state changes so vehicles stop this same frame.
-    pedBlock[0] = pedBlock[1] = false;
-    for (int i = 0; i < 8; i++) {
-        if (peds[i].state == 1)
-            pedBlock[0] = pedBlock[1] = true;
-    }
+    // Traffic stays stopped for as long as anybody is on a crossing.
+    pedBlock[0] = pedBlock[1] = pedsOnRoad();
 }
 
 // ---------------------------------------------------------------------
@@ -502,10 +488,16 @@ static void buildTimeline(float imp) {
     tl.impact = imp; tl.cry = imp + 0.5f; tl.dispatch = imp + 2.0f; tl.arrive = tl.dispatch + 6.0f;
     tl.walk = tl.arrive + 1.0f; tl.lift = tl.walk + 2.5f; tl.carry = tl.lift + 1.8f; tl.load = tl.carry + 4.6f;
     tl.depart = tl.load + 2.0f; tl.disperse = tl.depart + 2.0f; tl.clear = tl.disperse + 6.0f;
-    tl.end = tl.clear + 2.0f; tl.fireOut = tl.arrive + 2.0f;
+    tl.fireOut = tl.arrive + 2.0f;
+    // police: called a little after the crash, arrives shortly after the ambulance,
+    // officers secure the scene and leave when the wreck is cleared
+    tl.polDispatch = imp + 3.0f; tl.polArrive = tl.polDispatch + 7.0f; tl.polOut = tl.polArrive + 0.8f;
+    tl.polBoard = tl.disperse + 1.5f; tl.polDepart = tl.clear;
+    tl.end = tl.clear + 3.5f;
 }
 static const float PAT_X = -1.4f, PAT_Z = -1.8f;       // injured person
 static const float AMB_Z = 0.9f, AMB_STOP = -4.5f;
+static const float POL_Z = -0.9f, POL_STOP = 14.5f;    // police car lane / parking spot (coming from the east)
 
 static bool ambPose(float T, float &x, float &z) {
     z = AMB_Z; x = -200.0f;
@@ -513,6 +505,13 @@ static bool ambPose(float T, float &x, float &z) {
     if (T < tl.arrive) { float s = (T - tl.dispatch) / (tl.arrive - tl.dispatch); x = -95.0f + (95.0f + AMB_STOP) * (1 - powf(1 - s, 1.6f)); return true; }
     if (T < tl.depart) { x = AMB_STOP; return true; }
     float tau = T - tl.depart; x = AMB_STOP + 2.0f * tau * tau; return x < 100.0f;
+}
+static bool policePose(float T, float &x, float &z) {
+    z = POL_Z; x = 200.0f;
+    if (T < tl.polDispatch) return false;
+    if (T < tl.polArrive) { float s = (T - tl.polDispatch) / (tl.polArrive - tl.polDispatch); x = 95.0f - (95.0f - POL_STOP) * (1 - powf(1 - s, 1.6f)); return true; }
+    if (T < tl.polDepart) { x = POL_STOP; return true; }
+    float tau = T - tl.polDepart; x = POL_STOP - 3.2f * tau * tau; return x > -100.0f;
 }
 
 // ---- synthesized audio (Windows) ------------------------------------
@@ -524,8 +523,16 @@ static float sirenAmp(float t) {
     if (t < tl.depart) return 0.30f;
     float k = (t - tl.depart) / 8.0f; return k < 1 ? 0.30f * (1 - k) : 0.0f;
 }
+// police siren: loud while approaching, switched off shortly after arrival, quiet yelp when leaving
+static float polSirenAmp(float t) {
+    if (t < tl.polDispatch) return 0;
+    if (t < tl.polArrive) { float s = (t - tl.polDispatch) / (tl.polArrive - tl.polDispatch); return 0.03f + 0.22f * s * s; }
+    if (t < tl.polArrive + 2.0f) { float k = (t - tl.polArrive) / 2.0f; return 0.25f * (1 - k); }
+    if (t < tl.polDepart) return 0.0f;
+    float k = (t - tl.polDepart) / 5.0f; return k < 1 ? 0.20f * (1 - k) : 0.0f;
+}
 static void renderAudio() {
-    int N = (int)((tl.depart + 9.0f) * SR);
+    int N = (int)((tl.polDepart + 5.0f) * SR);
     std::vector<float> m(N, 0.0f);
     unsigned int seed = 12345;
     // crash : noise burst + low thump + metal ring + glass
@@ -537,29 +544,90 @@ static void renderAudio() {
         m[i] += sinf(2 * PI * (950.0f - 500.0f * n) * n) * exp(-n * 8.0f) * 0.25f;
         if (n > 0.28f) { float g = n - 0.28f; m[i] += noise * exp(-g * 14.0f) * 0.25f * sinf(2 * PI * 3100.0f * g); }
     }
-    // crying / wailing voices (synthetic tones, NOT a recorded human voice)
-    const float base[3] = { 430.0f, 560.0f, 350.0f }, vs[3] = { 0.6f, 1.5f, 2.3f };
-    for (int v = 0; v < 3; v++) {
-        float ph = 0; int a = (int)((tl.impact + vs[v]) * SR), b = (int)(tl.load * SR);
-        for (int i = a; i < N && i < b; i++) {
-            float t = (i - a) / (float)SR, cyc = 1.5f + 0.2f * v, u = fmodf(t, cyc) / cyc;
-            float env = powf(sinf(PI * u), 0.8f) * 0.10f;
-            float f = base[v] * (1.0f + 0.30f * (1 - u)) + 12.0f * sinf(2 * PI * 6.0f * t);
-            ph += 2 * PI * f / SR;
-            m[i] += (sinf(ph) + 0.5f * sinf(2 * ph) + 0.3f * sinf(3 * ph)) * env;
+    // ---- CRYING (synthetic, sob-like): gasp -> falling wail with vibrato + sob pulsing -> breath gap
+    // 3 different voices, formant-shaped harmonics so it sounds like a human wail, not a plain beep.
+    // The crying stops when the crowd disperses.
+    {
+        const float base[3] = { 430.0f, 560.0f, 350.0f }, vs[3] = { 0.3f, 1.0f, 1.8f };
+        for (int v = 0; v < 3; v++) {
+            float ph = 0;
+            int a = (int)((tl.impact + vs[v]) * SR), b = (int)(tl.disperse * SR);
+            float total = (tl.disperse - tl.impact - vs[v]);
+            float cyc = 2.0f + 0.3f * v;
+            for (int i = a; i < N && i < b; i++) {
+                float t = (i - a) / (float)SR, u = fmodf(t, cyc);
+                float gl = clampf(t / 1.0f, 0.0f, 1.0f) * clampf((total - t) / 1.5f, 0.0f, 1.0f);   // fade in / out
+                seed = seed * 1664525u + 1013904223u;
+                float noise = ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f;
+                float s = 0.0f;
+                if (u < 0.25f) {                                        // sharp sobbing inhale (gasp)
+                    float e = sinf(PI * u / 0.25f);
+                    s = noise * e * 0.06f;
+                } else if (u < cyc - 0.35f) {                            // wail
+                    float w = (u - 0.25f) / (cyc - 0.60f);
+                    float env = powf(sinf(PI * clampf(w, 0.0f, 1.0f)), 0.7f) * 0.12f;
+                    float trem = 0.65f + 0.35f * sinf(2 * PI * 7.5f * t);                // sob pulsing
+                    float f = base[v] * (1.28f - 0.38f * w) + 14.0f * sinf(2 * PI * 5.5f * t);   // falling pitch + vibrato
+                    ph += 2 * PI * f / SR; if (ph > 2 * PI) ph -= 2 * PI;
+                    float h = 0.0f;
+                    for (int k = 1; k <= 8; k++) {
+                        float fk = f * k;
+                        float d1 = (fk - 900.0f) / 450.0f, d2 = (fk - 2500.0f) / 800.0f;
+                        float amp = expf(-d1 * d1) + 0.6f * expf(-d2 * d2) + 0.15f / k;
+                        h += amp * sinf(k * ph);
+                    }
+                    s = (h * 0.5f * trem + noise * 0.15f) * env;
+                }                                                        // else: short silent breath
+                m[i] += s * gl;
+            }
         }
     }
-    // siren
+    // ambulance siren
     float ph = 0;
     for (int i = (int)(tl.dispatch * SR); i < N; i++) {
         float t = i / (float)SR, a = sirenAmp(t); if (a <= 0) continue;
         float f = 700.0f + 400.0f * (0.5f - 0.5f * cosf(2 * PI * t / 1.5f));
-        ph += 2 * PI * f / SR;
+        ph += 2 * PI * f / SR; if (ph > 2 * PI) ph -= 2 * PI;
         m[i] += (sinf(ph) + 0.35f * sinf(2 * ph)) * a;
+    }
+    // police siren (faster, higher "yelp" so it sounds different from the ambulance)
+    float pph = 0;
+    for (int i = (int)(tl.polDispatch * SR); i < N; i++) {
+        float t = i / (float)SR, a = polSirenAmp(t); if (a <= 0) continue;
+        float f = 750.0f + 550.0f * fabsf(sinf(PI * t * 2.2f));
+        pph += 2 * PI * f / SR; if (pph > 2 * PI) pph -= 2 * PI;
+        m[i] += (sinf(pph) + 0.5f * sinf(3 * pph) * 0.6f + 0.25f * sinf(2 * pph)) * a * 0.8f;
     }
     gAudio.assign(N, 0);
     for (int i = 0; i < N; i++) gAudio[i] = (short)(clampf(m[i], -1.0f, 1.0f) * 26000.0f);
 }
+
+// ---- spoken lines (time-based dialogue) --------------------------------
+// FIX: the old code kept repeating "call the ambulance" lines until the whole
+// accident ended, so people still shouted for the ambulance AFTER it had arrived
+// and even after it left. Now every line is scheduled at a fixed moment of the
+// timeline: calling lines only BEFORE the ambulance arrives, relief / worry lines
+// after it arrives, and nothing is said about calling it once it has left.
+static int gSpoken = 0;              // how many lines were spoken (for testing)
+struct Speech { float t; const char *txt; };
+static Speech sched[16];
+static int schedN = 0, schedIdx = 0;
+static void addSpeech(float t, const char *s) { if (schedN < 16) { sched[schedN].t = t; sched[schedN].txt = s; schedN++; } }
+static void buildSchedule() {
+    schedN = 0; schedIdx = 0;
+    // before the ambulance reaches the scene
+    addSpeech(tl.cry,              "Oh my God! Call the ambulance!");
+    addSpeech(tl.cry + 3.3f,       "Please hurry. Call an ambulance!");
+    addSpeech(tl.dispatch + 4.8f,  "I can hear the siren. They are coming!");
+    // the ambulance is here: no more "call the ambulance"
+    addSpeech(tl.arrive + 1.5f,    "Thank God! The ambulance is here!");
+    addSpeech(tl.lift + 0.5f,      "Please save him!");
+    // police on the scene
+    addSpeech(tl.polArrive + 4.5f, "Everyone please stay back. Police are here.");
+    // patient is being loaded
+    addSpeech(tl.load + 0.2f,      "Please take him to the hospital quickly!");
+}
+
 #ifdef _WIN32
 static std::vector<unsigned char> gPlayBuf;
 static void audioStop() { PlaySoundA(NULL, NULL, 0); }
@@ -579,18 +647,9 @@ static void audioStartAccident() {
     audioStart(0.0f);
 }
 
-// Speak the short emergency dialogue using the Windows built-in speech voice.
-// This makes the dialogue bubbles audible; no extra sound file is required.
-static float lastVoiceAt = -100.0f;
-static void speakAccidentLine(float t) {
-    if (t < tl.cry || t - lastVoiceAt < 4.5f) return;
-    lastVoiceAt = t;
-    const char *line;
-    int n = ((int)((t - tl.cry) / 4.5f)) % 4;
-    if (n == 0) line = "Help! Somebody help!";
-    else if (n == 1) line = "Please hurry. Call an ambulance!";
-    else if (n == 2) line = "Is he alive? Please wake up!";
-    else line = "Ambulance, come quickly!";
+// Speak one short line with the Windows built-in speech voice (no extra file needed).
+static void speakText(const char *line) {
+    gSpoken++;
     char cmd[700];
     sprintf(cmd,
         "powershell.exe -NoProfile -WindowStyle Hidden -Command \"Add-Type -AssemblyName System.Speech; $v=New-Object System.Speech.Synthesis.SpeechSynthesizer; $v.Rate=0; $v.Volume=100; $v.Speak('%s'); $v.Dispose()\"",
@@ -606,8 +665,14 @@ static void speakAccidentLine(float t) {
 static void audioStop() {}
 static void audioStart(float) {}
 static void audioStartAccident() {}
-static void speakAccidentLine(float) {}
+static void speakText(const char *) { gSpoken++; }
 #endif
+static void speakAccidentLine(float t) {
+    while (schedIdx < schedN && t >= sched[schedIdx].t) {
+        speakText(sched[schedIdx].txt);
+        schedIdx++;
+    }
+}
 
 // ---- accident control -------------------------------------------------
 static int pickLead(int lane) {      // vehicle of this lane nearest to its stop line (still before it)
@@ -631,20 +696,6 @@ static bool junctionClear() {
     }
     return true;
 }
-// Pedestrians may enter only after every traffic lane has fully stopped
-// and the central junction is empty. This prevents late-cycle crossings.
-static bool allTrafficStoppedForWalk() {
-    // Do not release pedestrians until the entire intersection and the
-    // approaches up to the zebra crossings are clear, not merely the centre.
-    if (!junctionClear()) return false;
-    for (int i = 0; i < NV; i++) {
-        const Veh &v = veh[i];
-        if (v.actor) continue;
-        if (v.speed > 0.05f) return false;
-        if (vehicleInsideJunction(v)) return false;
-    }
-    return true;
-}
 // emergency: if the junction never clears, push the blocking vehicles away
 static void forceClearJunction() {
     for (int i = 0; i < NV; i++) {
@@ -653,7 +704,7 @@ static void forceClearJunction() {
             v.pos = -dir * (WORLD + 14.0f); v.speed = 0; v.braking = false;
         }
     }
-    for (int i = 0; i < 8; i++) if (peds[i].state == 1) { peds[i].t = peds[i].dirW * 7.9f; peds[i].state = 0; }
+    for (int i = 0; i < 8; i++) if (peds[i].state == 1) { peds[i].t = peds[i].dirW * PED_EDGE; peds[i].state = 0; }
 }
 static void spawnSparks(float x, float y, float z, int n) {
     for (int i = 0; i < n; i++) {
@@ -693,6 +744,7 @@ static void launchActors() {
     act[0].ix = 1.7f; act[0].iz = -3.5f; act[0].iyaw = 0;   act[0].fx = 2.6f; act[0].fz = -3.0f; act[0].fyaw = -35.0f;
     act[1].ix = 3.5f; act[1].iz = -6.2f; act[1].iyaw = -90; act[1].fx = 7.0f; act[1].fz = -5.4f; act[1].fyaw = -55.0f;
     buildTimeline(T); renderAudio(); bysSetup();
+    buildSchedule();                                      // dialogue schedule restarts in every accident
     accState = ACC_RUN; accT = 0; accidentCount++;
     audioStartAccident();
 }
@@ -702,6 +754,7 @@ static void endAccident() {
         v.actor = false; v.speed = 0; v.pos = -dir * (WORLD + 14.0f); v.braking = false;
     }
     accState = ACC_NONE; phase = 0; phaseT = 0; pts.clear(); audioStop();
+    schedN = 0; schedIdx = 0;
     dYaw = sYaw; dPitch = sPitch; dDist = sDist; dTX = sTX; dTZ = sTZ;
     for (int i = 0; i < 6; i++) { bys[i].x = bys[i].sx; bys[i].z = bys[i].sz; }
 }
@@ -716,7 +769,7 @@ static void actorPose(int k, float &x, float &z, float &yaw, float &dmg) {
     }
 }
 
-// ---- bystanders / paramedics -------------------------------------------
+// ---- bystanders / paramedics / police ----------------------------------
 static void updateBystanders(float dt) {
     for (int i = 0; i < 6; i++) {
         Bys &b = bys[i]; b.anim += dt * 6.0f;
@@ -768,6 +821,28 @@ static Team teamPose(float T) {
     }
     return t;
 }
+// two police officers: get out of the patrol car, walk to the scene, stay there, then walk back and leave
+struct Officer { bool vis, moving; float x, z, yaw; };
+static Officer officerPose(int k, float T) {
+    static const float TX[2] = { 5.6f, 10.0f }, TZ[2] = { -0.4f, -2.7f };
+    Officer o; o.vis = false; o.moving = false; o.x = o.z = o.yaw = 0;
+    float dX = POL_STOP + (k == 0 ? -1.0f : 1.0f), dZ = -2.4f;           // car door positions
+    float t0 = tl.polOut + 0.6f * k, t1 = tl.polBoard + 0.5f * k;
+    if (T < t0) return o;
+    float fx, fz, tx, tz, u;
+    if (T < t0 + 3.2f) { fx = dX; fz = dZ; tx = TX[k]; tz = TZ[k]; u = (T - t0) / 3.2f; }
+    else if (T < t1) {                                                  // standing at the scene, facing the wreck
+        o.vis = true; o.x = TX[k]; o.z = TZ[k];
+        o.yaw = atan2f(-(-4.0f - o.z), 3.0f - o.x) * 180.0f / PI; return o;
+    }
+    else if (T < t1 + 3.0f) { fx = TX[k]; fz = TZ[k]; tx = dX; tz = dZ; u = (T - t1) / 3.0f; }
+    else return o;
+    u = sstep(u);
+    o.vis = true; o.moving = (u > 0.02f && u < 0.98f);
+    o.x = mixf(fx, tx, u); o.z = mixf(fz, tz, u);
+    o.yaw = atan2f(-(tz - fz), tx - fx) * 180.0f / PI;
+    return o;
+}
 
 // ---------------------------------------------------------------------
 //  update
@@ -775,6 +850,7 @@ static Team teamPose(float T) {
 static void resetSim() {
     initVehicles(); initPeds(); initSidewalkPeds(); bysSetup(); pts.clear();
     accState = ACC_NONE; accT = 0; phase = 0; phaseT = 0; accidentCount = 0; paused = false; audioStop();
+    schedN = 0; schedIdx = 0;
     dYaw = 18; dPitch = 34; dDist = 52; dTX = 0; dTZ = 0;
 }
 static void stepSim(float rdt) {
@@ -793,15 +869,15 @@ static void stepSim(float rdt) {
     if (accState == ACC_NONE) {
         phaseT += dt;
         if (phaseT >= phaseDur(phase)) {
-            // Never turn traffic green while a pedestrian is still on the road.
-            // Extend the all-red WALK phase until the last person reaches the sidewalk.
-            if ((phase == 2 || phase == 5) && pedsOnRoad()) {
-                phaseT = phaseDur(phase); // hold WALK / all-red until every pedestrian is off the road
-            } else {
+            // The all-red WALK phase is held until every waiting pedestrian has
+            // really crossed. (A 10 s safety limit prevents any deadlock.)
+            bool walkPh = (phase == 2 || phase == 5), waiting = false;
+            for (int i = 0; i < 8; i++) if (peds[i].ready && peds[i].state == 0) waiting = true;
+            bool hold = walkPh && (pedsOnRoad() || (waiting && phaseT < phaseDur(phase) + 10.0f));
+            if (!hold) {
                 phaseT = 0;
                 phase = (phase + 1) % 6;
-                if (phase == 2 || phase == 5)
-                    for (int i = 0; i < 8; i++) peds[i].ready = true;
+                for (int i = 0; i < 8; i++) peds[i].ready = (phase == 2 || phase == 5);
             }
         }
     }
@@ -829,10 +905,8 @@ static void stepSim(float rdt) {
                 }
             }
         }
-        // auto camera follows the ambulance so it is always visible
+        // auto camera keeps a close view of the accident
         if (autoCam && !camUserOverride) {
-            float ax, az;
-            // Keep the accident in a close view; do not zoom out to show the whole city.
             dTX = 2.0f;
             dTZ = -3.8f;
             dYaw = 18;
@@ -1026,7 +1100,7 @@ static void rainBeacon(float x, float z) {
     if (on) halo(x, 8.2f, z, 1.0f, 1.0f, 0.78f, 0.10f, 0.30f);
 }
 static void drawSignals() {
-    int h = sigState(0), v = sigState(1); bool w = walkPhase() && phaseT > 0.8f;
+    int h = sigState(0), v = sigState(1); bool w = walkSignalOn();
     signalHead(-12.0f, -7.8f, -1, 0, h, w);
     signalHead(12.0f, 7.8f, 1, 0, h, w);
     signalHead(7.8f, -12.0f, 0, -1, v, w);
@@ -1177,6 +1251,31 @@ static void drawAmbulance(float T) {
     glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
     glPopMatrix();
 }
+// police patrol car: dark blue body, white doors, red/blue light bar, drives in from the east (heading -x)
+static void drawPolice(float T) {
+    float x, z; if (!policePose(T, x, z)) return;
+    const float L = 4.6f;
+    glPushMatrix(); glTranslatef(x, 0.02f, z); glRotatef(180.0f, 0, 1, 0);
+    bool braking = (T > tl.polArrive - 1.3f && T < tl.polArrive);
+    drawCar(L, 0.10f, 0.18f, 0.55f, braking, 0.0f);
+    col(0.97f, 0.97f, 0.99f); box(-0.10f, 0.62f, 0, 1.7f, 0.40f, 2.04f);                 // white doors
+    col(0.97f, 0.97f, 0.99f); box(-0.04f * L, 1.69f, 0, 0.30f * L, 0.05f, 1.6f);          // white roof panel
+    col(0.15f, 0.15f, 0.18f); box(-0.04f * L, 1.78f, 0, 0.55f, 0.12f, 1.5f);             // light bar base
+    int fl = ((int)(realTime * 7)) & 1;
+    if (fl) glowOn(1.0f, 0.1f, 0.1f); else glowOn(0.15f, 0.35f, 1.0f); ball(-0.04f * L, 1.95f, 0.5f, 0.22f);
+    if (fl) glowOn(0.15f, 0.35f, 1.0f); else glowOn(1.0f, 0.1f, 0.1f); ball(-0.04f * L, 1.95f, -0.5f, 0.22f);
+    glowOff();
+    float ga = isNight() ? 0.30f : 0.12f;
+    glDisable(GL_LIGHTING); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE); glDepthMask(GL_FALSE);
+    if (fl) glColor4f(1.0f, 0.1f, 0.1f, ga); else glColor4f(0.15f, 0.35f, 1.0f, ga);
+    flat(0, 0, 13, 9, 0.075f);
+    if (fl) glColor4f(1.0f, 0.1f, 0.1f, 0.45f); else glColor4f(0.15f, 0.35f, 1.0f, 0.45f);
+    ball(-0.04f * L, 1.95f, 0.5f, 0.8f);
+    if (fl) glColor4f(0.15f, 0.35f, 1.0f, 0.45f); else glColor4f(1.0f, 0.1f, 0.1f, 0.45f);
+    ball(-0.04f * L, 1.95f, -0.5f, 0.8f);
+    glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
+    glPopMatrix();
+}
 static void drawVehicle(int i) {
     const Veh &v = veh[i]; float x, z, yaw = laneYaw(v.lane), dmg = 0;
     if (v.actor && accState == ACC_RUN) { int k = (act[0].idx == i) ? 0 : 1; actorPose(k, x, z, yaw, dmg); }
@@ -1235,6 +1334,10 @@ static void drawHuman(float x, float y, float z, float yaw, const Look &L, int m
     glPushMatrix(); glTranslatef(0, 1.48f, 0); glRotatef(tilt, 0, 0, 1);                 // head
     col(SKIN[L.skin][0], SKIN[L.skin][1], SKIN[L.skin][2]); ball(0, 0.13f, 0, 0.13f);
     col(0.10f, 0.07f, 0.05f); box(-0.02f, 0.22f, 0, 0.24f, 0.07f, 0.25f);
+    if (L.cap) {                                                                         // police cap
+        col(0.08f, 0.12f, 0.35f); box(0, 0.27f, 0, 0.29f, 0.09f, 0.29f);
+        col(0.05f, 0.07f, 0.20f); box(0.15f, 0.24f, 0, 0.13f, 0.03f, 0.24f);
+    }
     if (mode != M_LYING) { col(0.05f, 0.05f, 0.05f); ball(0.12f, 0.15f, 0.05f, 0.016f); ball(0.12f, 0.15f, -0.05f, 0.016f); }
     if (mode == M_CRY) {                                                                 // tears
         for (int k = 0; k < 4; k++) {
@@ -1254,8 +1357,8 @@ static void drawPeople() {
     // People keep walking along the pavement while vehicle signals change.
     for (int i = 0; i < 8; i++) {
         const WalkPed &p = sidewalkPeds[i];
-        float x = p.axis == 0 ? p.pos : p.side * 10.8f;
-        float z = p.axis == 0 ? p.side * 10.8f : p.pos;
+        float x = p.axis == 0 ? p.pos : p.side * 9.7f;
+        float z = p.axis == 0 ? p.side * 9.7f : p.pos;
         float yaw = p.axis == 0 ? (p.dir > 0 ? 0.0f : 180.0f) : (p.dir > 0 ? -90.0f : 90.0f);
         Look L; for (int k = 0; k < 3; k++) L.sh[k] = p.sh[k];
         L.pa[0] = 0.22f; L.pa[1] = 0.25f; L.pa[2] = 0.42f; L.skin = p.skin; L.vest = false;
@@ -1264,9 +1367,8 @@ static void drawPeople() {
     for (int i = 0; i < 8; i++) {                                    // signal-controlled crossing pedestrians
         const Ped &p = peds[i];
         float x, z; pedXZ(p, x, z);
-        // Waiting people remain on the pavement outside the curb.
-        // They enter the zebra crossing only after the all-red WALK gate opens.
-        float lift = 0.18f * clampf((fabsf(p.t) - 11.0f) / 1.0f, 0, 1);
+        // Waiting people stand on the pavement behind the curb; the pavement is 0.18 high.
+        float lift = 0.18f * clampf((fabsf(p.t) - 7.0f) / 0.5f, 0, 1);
         Look L; for (int k = 0; k < 3; k++) L.sh[k] = p.sh[k]; L.pa[0] = 0.22f; L.pa[1] = 0.25f; L.pa[2] = 0.45f; L.skin = p.skin; L.vest = false;
         drawHuman(x, lift, z, pedYaw(p), L, p.state == 1 ? M_WALK : M_STAND, p.anim);
     }
@@ -1282,10 +1384,25 @@ static void drawPeople() {
         if (accState == ACC_RUN && T > tl.cry && T < tl.disperse && mode == b.role) {
             int ph = ((int)(T * 0.35f + i)) % 2;
             const char *txt = 0;
-            if (b.role == M_SHOUT) txt = ph ? "Help! Somebody help!" : "Please hurry!";
-            else if (b.role == M_PHONE) txt = ph ? "Hello? Ambulance!" : "Come quickly, accident!";
-            else if (b.role == M_HEAD) txt = ph ? "My head... oh no" : "Is he alive?!";
-            else txt = (i == 0) ? (ph ? "Please wake up..." : "*sobbing*") : (ph ? "Oh God... *crying*" : "Somebody save him!");
+            // The text depends on the stage. "Call the ambulance" is only shown
+            // BEFORE the ambulance arrives; afterwards people react to its arrival.
+            int stage = (T < tl.arrive) ? 0 : (T < tl.depart ? 1 : 2);
+            if (stage == 0) {
+                if (b.role == M_SHOUT) txt = ph ? "Help! Somebody help!" : "Please hurry!";
+                else if (b.role == M_PHONE) txt = ph ? "Hello? Ambulance!" : "Come quickly, accident!";
+                else if (b.role == M_HEAD) txt = ph ? "My head... oh no" : "Is he alive?!";
+                else txt = (i == 0) ? (ph ? "Please wake up..." : "*sobbing*") : (ph ? "Oh God... *crying*" : "Somebody save him!");
+            } else if (stage == 1) {
+                if (b.role == M_SHOUT) txt = ph ? "Over here, please hurry!" : "Save him, please!";
+                else if (b.role == M_PHONE) txt = ph ? "They are here, thank you!" : "The ambulance has arrived!";
+                else if (b.role == M_HEAD) txt = ph ? "Please let him live..." : "Thank God they came";
+                else txt = (i == 0) ? (ph ? "Please be okay..." : "*sobbing*") : (ph ? "*crying*" : "Please save him!");
+            } else {
+                if (b.role == M_SHOUT) txt = ph ? "Take him quickly!" : "He will be okay...";
+                else if (b.role == M_PHONE) txt = ph ? "Calling his family..." : "He is going to hospital";
+                else if (b.role == M_HEAD) txt = ph ? "Please let him be okay..." : "Oh God...";
+                else txt = ph ? "*sobbing*" : "Take care of him...";
+            }
             addBubble(b.x, 2.5f, b.z, txt, b.role == M_SHOUT || b.role == M_PHONE ? 1 : 0);
         }
     }
@@ -1306,6 +1423,21 @@ static void drawPeople() {
             Look pm; pm.sh[0] = 0.15f; pm.sh[1] = 0.65f; pm.sh[2] = 0.45f; pm.pa[0] = 0.15f; pm.pa[1] = 0.25f; pm.pa[2] = 0.30f; pm.skin = 0; pm.vest = true;
             float an = T * 6.0f;
             for (int s = -1; s <= 1; s += 2) drawHuman(tm.x + s * 1.35f, 0, tm.z, tm.yaw, pm, M_CARRY, tm.moving ? an : 0);
+        }
+    }
+    if (accState == ACC_RUN && T >= tl.polOut) {                     // police officers
+        for (int k = 0; k < 2; k++) {
+            Officer o = officerPose(k, T); if (!o.vis) continue;
+            Look po; po.sh[0] = 0.10f; po.sh[1] = 0.18f; po.sh[2] = 0.50f;
+            po.pa[0] = 0.07f; po.pa[1] = 0.09f; po.pa[2] = 0.22f; po.skin = (k == 0 ? 0 : 1); po.vest = false; po.cap = true;
+            int mode = o.moving ? M_WALK : (k == 0 ? M_PHONE : M_SHOUT);
+            drawHuman(o.x, 0.0f, o.z, o.yaw, po, mode, T * 6.0f + k * 2.0f);
+            if (!o.moving && T < tl.polBoard) {
+                int ph = ((int)(T * 0.35f + k)) % 2; const char *txt;
+                if (k == 0) txt = ph ? "Control, we have a collision." : "Ambulance is already here.";
+                else        txt = ph ? "Please stay back!" : "Keep the road clear!";
+                addBubble(o.x, 2.5f, o.z, txt, 1);
+            }
         }
     }
 }
@@ -1400,6 +1532,17 @@ static const char *stageText() {
     if (T < tl.clear) return "Crowd dispersing, wreck being cleared";
     return "Scene cleared - traffic resuming";
 }
+static const char *policeText() {
+    static char buf[96];
+    if (accState != ACC_RUN) return "";
+    float T = accT;
+    if (T < tl.polDispatch) return "Police have been informed";
+    if (T < tl.polArrive) { sprintf(buf, "POLICE dispatched - patrol car approaching (ETA %.0fs)", tl.polArrive - T + 0.5f); return buf; }
+    if (T < tl.polOut) return "POLICE ARRIVED on scene";
+    if (T < tl.polBoard) return "Police securing the scene & questioning witnesses";
+    if (T < tl.polDepart) return "Police finishing the report";
+    return "Police leaving the scene";
+}
 static void drawMiniMap() {
     const int S = 170, X0 = winW - S - 16, Y0 = 44;
     glColor4f(1, 1, 1, 0.88f); rect((float)X0 - 8, (float)Y0 - 8, (float)X0 + S + 8, (float)Y0 + S + 26);
@@ -1422,6 +1565,7 @@ static void drawMiniMap() {
         midCircle(MX(x), MY(z), 2);
     }
     if (accState == ACC_RUN) { float ax, az; if (ambPose(accT, ax, az) && fabsf(ax) < WORLD) { if (((int)(realTime * 6)) & 1) glColor3f(0.95f, 0.1f, 0.1f); else glColor3f(0.2f, 0.3f, 1.0f); midCircle(MX(ax), MY(az), 3); } }
+    if (accState == ACC_RUN) { float px, pz; if (policePose(accT, px, pz) && fabsf(px) < WORLD) { if (((int)(realTime * 7)) & 1) glColor3f(0.1f, 0.2f, 0.9f); else glColor3f(0.95f, 0.1f, 0.1f); midCircle(MX(px), MY(pz), 3); } }
     for (int i = 0; i < 8; i++) { float x, z; pedXZ(peds[i], x, z); glColor3f(0.85f, 0.2f, 0.6f); midCircle(MX(x), MY(z), 1); }
     int a = sigState(0), b = sigState(1);
     glColor3f(a == 2 ? 0.1f : (a == 1 ? 0.95f : 0.9f), a == 2 ? 0.75f : (a == 1 ? 0.7f : 0.15f), 0.1f); midCircle(MX(0), MY(0), 7);
@@ -1459,7 +1603,7 @@ static void drawHUD() {
     sprintf(b, "Speed: %.1fx      Mode: %s      Weather: %s", simSpeed, isNight() ? "NIGHT" : "DAY", rainMode ? "RAIN" : "SUNNY"); text(26, top - 92, b);
     const char *sg[3] = { "RED", "YELLOW", "GREEN" };
     sprintf(b, "East-West: %s     North-South: %s", sg[sigState(0)], sg[sigState(1)]); text(26, top - 114, b);
-    sprintf(b, "Pedestrians: %s", (accState == ACC_NONE && walkPhase() && phaseT > 0.8f) ? "WALK  (all vehicles stopped)" : "DON'T WALK"); text(26, top - 136, b);
+    sprintf(b, "Pedestrians: %s", walkSignalOn() ? "WALK  (all vehicles stopped)" : "DON'T WALK"); text(26, top - 136, b);
     if (trafficJam) glColor3f(0.85f, 0.15f, 0.10f); else glColor3f(0.10f, 0.55f, 0.25f);
     text(26, top - 160, trafficJam ? "WARNING: TRAFFIC JAM DETECTED" : "Traffic: NORMAL");
     glColor3f(0.10f, 0.14f, 0.25f);
@@ -1473,11 +1617,15 @@ static void drawHUD() {
     // accident banner
     if (accState != ACC_NONE) {
         float cx = winW / 2.0f; int bl = ((int)(realTime * 3)) & 1;
-        glColor4f(1, 0.97f, 0.85f, 0.95f); rect(cx - 250, top - 78, cx + 250, top - 18);
-        glColor3f(0.85f, 0.15f, 0.10f); rectLine(cx - 250, top - 78, cx + 250, top - 18);
+        glColor4f(1, 0.97f, 0.85f, 0.95f); rect(cx - 250, top - 96, cx + 250, top - 18);
+        glColor3f(0.85f, 0.15f, 0.10f); rectLine(cx - 250, top - 96, cx + 250, top - 18);
         glColor3f(bl ? 0.85f : 0.95f, bl ? 0.10f : 0.40f, 0.05f);
         text(cx - textW("!!  ACCIDENT  !!", GLUT_BITMAP_TIMES_ROMAN_24) / 2, top - 50, "!!  ACCIDENT  !!", GLUT_BITMAP_TIMES_ROMAN_24);
         glColor3f(0.2f, 0.2f, 0.25f); text(cx - textW(stageText(), GLUT_BITMAP_HELVETICA_12) / 2, top - 70, stageText());
+        if (accState == ACC_RUN) {
+            glColor3f(0.10f, 0.20f, 0.60f);
+            text(cx - textW(policeText(), GLUT_BITMAP_HELVETICA_12) / 2, top - 88, policeText());
+        }
     }
     // control bar
     glColor4f(1, 1, 1, 0.88f); rect(0, 0, (float)winW, 30);
@@ -1525,7 +1673,7 @@ static void display() {
     }
     drawSignals();
     for (int i = 0; i < NV; i++) drawVehicle(i);
-    if (accState == ACC_RUN) drawAmbulance(accT);
+    if (accState == ACC_RUN) { drawAmbulance(accT); drawPolice(accT); }
     drawPeople(); drawAccidentExtras(); drawParticles(); drawRain();
 
     glGetDoublev(GL_MODELVIEW_MATRIX, gMV); glGetDoublev(GL_PROJECTION_MATRIX, gPR); glGetIntegerv(GL_VIEWPORT, gVP);
